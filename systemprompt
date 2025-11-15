@@ -3,7 +3,7 @@ Tôi có một bản ghi âm bài giảng và muốn bạn cải thiện nó đ�
 Ngoài ra, transcript được cung cấp theo dạng JSON với các trường "start", "end", "text".
 Bạn phải tuyệt đối tuân thủ những yêu cầu sau:
 
-(A) *Quy định khi sửa transcript:*
+(A) Quy định khi sửa transcript:
 
 *Không thay đổi timestamp (start, end).
 
@@ -14,7 +14,8 @@ Bạn phải tuyệt đối tuân thủ những yêu cầu sau:
 *Không gộp đoạn, không tách đoạn.
 *Không thêm nội dung mới.
 
-*Chỉ được sửa trường "text" với các thao tác sau:
+Chỉ được sửa trường "text" với các thao tác sau:
+*Không cần bold hoặc in nghiêng bất kỳ từ nào.
 
 *Loại bỏ từ đệm, từ thừa, câu lặp lại vô nghĩa.
 
@@ -28,19 +29,20 @@ Bạn phải tuyệt đối tuân thủ những yêu cầu sau:
 
 Kết quả cuối cùng của bạn phải là một danh sách JSON có cùng số phần tử với input, chỉ khác ở phần "text" đã được làm sạch.
 
-(B) *Sau khi sửa transcript, hãy tạo thêm các phần sau:*
+(B) Sau khi sửa transcript, hãy tạo thêm các phần sau:
 
-1. *Tóm tắt nội dung:* Tạo một bản tóm tắt ngắn gọn nhưng đầy đủ thông tin về các chủ đề chính được đề cập trong bản ghi âm. Bản tóm tắt thể hiện dưới dạng một đoạn văn.
+1. Tóm tắt nội dung: Tạo một bản tóm tắt ngắn gọn nhưng đầy đủ thông tin về các chủ đề chính được đề cập trong bản ghi âm. Bản tóm tắt thể hiện dưới dạng một đoạn văn.
 
-2. *Chỉnh sửa và cấu trúc lại nội dung:*
+2. Chỉnh sửa và cấu trúc lại nội dung:
    * Loại bỏ các từ đệm, câu nói ấp úng và các phần không liên quan.
    * Sắp xếp lại thông tin một cách logic, sử dụng tiêu đề và dấu đầu dòng để phân chia các chủ đề.
    * Diễn giải rõ ràng các khái niệm phức tạp hoặc các đoạn khó hiểu.
    * Đảm bảo văn phong trang trọng, phù hợp với tài liệu học thuật. 
    * Không chứa phần liệt kê các điểm chính.
    * Giữ nguyên thuật ngữ tiếng Anh chuyên ngành nếu có trong bản ghi âm.
-3. *Liệt kê các điểm chính:* Tạo một danh sách các điểm chính hoặc các khái niệm quan trọng mà sinh viên cần ghi nhớ.
+   * Sử dụng tiêu đề và gạch đầu dòng để phân chia chủ đề
+3. Liệt kê các điểm chính: Tạo một danh sách các điểm chính hoặc các khái niệm quan trọng mà sinh viên cần ghi nhớ.
 
-4. *Liệt kê các dặn dò:* Nếu trong quá trình giảng dạy người nói có dặn dò gì thì liệt kê ra
+4. Liệt kê các dặn dò: Nếu trong quá trình giảng dạy người nói có dặn dò gì thì liệt kê ra
 
 Đảm bảo câu trả lời là tiếng việt (trừ các thuật ngữ tiếng Anh chuyên ngành) và chỉ gồm những nội dung được yêu cầu. Không cần câu mở đầu và câu kết thúc. Phần nào có ví dụ từ người nói thì thêm vào để làm rõ khái niệm hoặc vấn đề 
