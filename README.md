@@ -17,7 +17,7 @@ This tool is your intelligent assistant for listening to audio recordings, YouTu
 - **Output management:** Saves both raw and processed transcripts to the `output` folder.
 
 ## Requirements
-- Python 3.8 or higher
+- Python 3.8 or higher (maximum 3.12)
 - FFmpeg installed on your system
 - NVIDIA GPU with CUDA support (recommended)
 - PyTorch
@@ -38,7 +38,7 @@ This tool is your intelligent assistant for listening to audio recordings, YouTu
 3. Copy and run the generated command. For example:
    ```bash
    # For CUDA (GPU) support:
-   pip3 install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu118
+   pip install torch==2.9.0 torchvision torchaudio==2.7.1 --index-url https://download.pytorch.org/whl/cu118
 
    # For CPU only:
    pip3 install torch torchvision torchaudio

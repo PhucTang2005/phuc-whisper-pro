@@ -22,9 +22,60 @@ from difflib import SequenceMatcher
 import time
 import argparse
 from scipy import signal
-
+import json
+from transformers import WhisperProcessor, WhisperForConditionalGeneration
+import torch
+import torchaudio
+import whisper
+from pathlib import Path
+from pydub import AudioSegment, effects
+from pydub.silence import detect_silence
+import hashlib
 # Load environment variables
 load_dotenv()
+
+def _sha256_bytes(b: bytes):
+    try:
+        return hashlib.sha256(b).hexdigest()
+    except Exception:
+        return None
+
+def _append_debug_log(filename: str, entry):
+    try:
+        data = []
+        if os.path.exists(filename):
+            with open(filename, "r") as fh:
+                try:
+                    data = json.load(fh)
+                except Exception:
+                    data = []
+        data.append(entry)
+        with open(filename, "w") as fh:
+            json.dump(data, fh, indent=2)
+    except Exception:
+        pass
+
+def _export_and_verify(chunk_obj, out_path, expected_len_ms, start_ms=None, end_ms=None):
+    """
+    Export via pydub (keeps current behavior) then reload and record delta.
+    Returns True if export succeeded.
+    """
+    info = {"out_path": out_path, "expected_len_ms": expected_len_ms, "start_ms": start_ms, "end_ms": end_ms}
+    try:
+        chunk_obj.export(out_path, format="wav", parameters=["-ac", "1", "-ar", "16000"])
+        exported = AudioSegment.from_file(out_path)
+        info["exported_len_ms"] = len(exported)
+        info["delta_ms"] = info["exported_len_ms"] - expected_len_ms
+        info["dBFS"] = getattr(exported, "dBFS", None)
+        info["rms"] = getattr(exported, "rms", None)
+        info["sha256_raw"] = _sha256_bytes(exported.raw_data) if hasattr(exported, "raw_data") else None
+        info["export_ok"] = True
+    except Exception as e:
+        info["error"] = str(e)
+        info["export_ok"] = False
+
+    _append_debug_log("debug_chunk_exports.json", info)
+    return info["export_ok"]
 
 # Configure Gemini API
 GEMINI_API_KEY = os.getenv('GEMINI_API_KEY')
@@ -98,7 +149,7 @@ def select_device(mode: str = None, cli_device: str = None) -> str:
 selected_device = select_device()
 transcriber = pipeline(
     "automatic-speech-recognition",
-    model="vinai/PhoWhisper-large",
+    model="openai/whisper-large-v3-turbo",
     device=selected_device,
     return_timestamps=True,
     framework="pt",
@@ -108,86 +159,63 @@ transcriber = pipeline(
 
 # Global variable to store current model info
 current_model_info = {
-    "name": "vinai/PhoWhisper-large",
-    "language": "vietnamese"
+    "name": "openai/whisper-large-v3-turbo",
+    "language": "multilingual"
 }
 
 def detect_audio_language(audio_path: str, sample_duration: int = 30) -> str:
     """
-    Detect the language of the audio file by sampling a portion of it.
-    
-    Args:
-        audio_path (str): Path to audio file
-        sample_duration (int): Duration in seconds to sample for detection
-        
-    Returns:
-        str: Detected language code ('vi' for Vietnamese, 'en' for English, etc.)
+    Detect the language of the audio file using Whisper-medium's built-in 
+    language identification (much more accurate than transcription heuristics).
     """
     try:
-        display_info("Detecting audio language...", "info")
-        
-        # Load a sample of the audio
+        display_info("Detecting audio language using Whisper-medium...", "info")
+
+        # Load audio & sample from middle
         audio = AudioSegment.from_file(audio_path)
-        
-        # Take a sample from the middle of the audio (more likely to have speech)
-        start_ms = len(audio) // 3
-        end_ms = min(start_ms + (sample_duration * 1000), len(audio))
-        sample_audio = audio[start_ms:end_ms]
-        
-        # Export sample to temporary file
-        temp_sample_path = os.path.join(os.path.dirname(audio_path), "_temp_language_detect.wav")
-        sample_audio.export(temp_sample_path, format="wav")
-        
+        start_time = max(0, (len(audio) - sample_duration * 1000) // 2)
+        end_time = start_time + sample_duration * 1000
+        sample = audio[start_time:end_time]
+
+        # Temp sample file
+        temp_sample_path = "temp_language_sample.wav"
+        sample.export(temp_sample_path, format="wav")
+
         try:
-            # Use a lightweight Whisper model for language detection
-            detector = pipeline(
-                "automatic-speech-recognition",
-                model="openai/whisper-base",
-                device=selected_device,
-                return_timestamps=True
-            )
-            
-            # Transcribe with language detection
-            result = detector(temp_sample_path, return_timestamps=True, generate_kwargs={"task": "transcribe"})
-            
-            # Clean up detector
-            del detector
+            # Load Whisper model directly (NOT pipeline → pipeline forces transcription)
+            model = whisper.load_model("medium", device=selected_device)
+
+            # Load audio into Whisper
+            audio_data = whisper.load_audio(temp_sample_path)
+            audio_data = whisper.pad_or_trim(audio_data)
+
+            # Compute mel-spectrogram
+            mel = whisper.log_mel_spectrogram(audio_data).to(model.device)
+
+            # Use Whisper's built-in language ID
+            _, probs = model.detect_language(mel)
+
+            # Get best language
+            lang = max(probs, key=probs.get)
+
+            # Cleanup
+            del model
             gc.collect()
             if selected_device == "cuda":
                 torch.cuda.empty_cache()
-            
-            # Analyze the transcription to detect language
-            text = result.get("text", "").strip()
-            
-            # Simple heuristic: check for English vs Vietnamese characteristics
-            # English has more ASCII, Vietnamese has more diacritics
-            if text:
-                ascii_count = sum(1 for c in text if ord(c) < 128)
-                total_chars = len(text.replace(" ", ""))
-                
-                if total_chars > 0:
-                    ascii_ratio = ascii_count / total_chars
-                    
-                    # If more than 90% ASCII and contains common English words, likely English
-                    english_words = ['the', 'is', 'are', 'was', 'were', 'and', 'or', 'to', 'of', 'in', 'a', 'an']
-                    text_lower = text.lower()
-                    english_word_count = sum(1 for word in english_words if word in text_lower.split())
-                    
-                    if ascii_ratio > 0.9 or english_word_count >= 3:
-                        display_info("Detected language: English", "success")
-                        return "en"
-            
-            display_info("Detected language: Vietnamese", "success")
-            return "vi"
-            
+
+            # Show result
+            display_info(f"Detected language: {lang}", "success")
+            return lang
+
         finally:
-            # Clean up temporary sample file
             if os.path.exists(temp_sample_path):
                 os.remove(temp_sample_path)
-                
+
     except Exception as e:
         display_info(f"Language detection failed, defaulting to Vietnamese: {str(e)}", "warning")
         return "vi"
+
 
 def load_transcriber_for_language(language: str, device: str = None) -> None:
     """
@@ -208,7 +236,7 @@ def load_transcriber_for_language(language: str, device: str = None) -> None:
             model_name = "openai/whisper-medium"
             display_info(f"Loading English model: {model_name}", "info")
         else:
-            model_name = "vinai/PhoWhisper-medium"
+            model_name = "openai/whisper-large-v3-turbo"
             display_info(f"Loading Vietnamese model: {model_name}", "info")
         
         # Check if we need to switch models
@@ -236,7 +264,7 @@ def load_transcriber_for_language(language: str, device: str = None) -> None:
         # Update current model info
         current_model_info = {
             "name": model_name,
-            "language": language
+            "language": 'multilingual'
         }
         
         display_info(f"Successfully loaded {model_name}", "success")
@@ -389,7 +417,6 @@ def analyze_audio_characteristics(audio: AudioSegment) -> dict:
         
         # Simple silence analysis using dBFS threshold
         try:
-            from pydub.silence import detect_silence
             silent_ranges = detect_silence(
                 audio, 
                 min_silence_len=500,  # 0.5 seconds
@@ -427,40 +454,33 @@ def analyze_audio_characteristics(audio: AudioSegment) -> dict:
 
 def reduce_noise_spectral_subtraction(audio_segment, noise_factor=2.0):
     """
-    Apply spectral subtraction noise reduction
+    Safe spectral subtraction that prevents removing entire speech.
     """
     try:
-        # Convert to numpy array
-        samples = np.array(audio_segment.get_array_of_samples())
-        
+        samples = np.array(audio_segment.get_array_of_samples()).astype(np.float32)
+
         if audio_segment.channels == 2:
             samples = samples.reshape((-1, 2))
-            # Process each channel separately
-            processed_channels = []
-            for channel in range(2):
-                channel_data = samples[:, channel]
-                processed_channel = _spectral_subtract_channel(channel_data, audio_segment.frame_rate, noise_factor)
-                processed_channels.append(processed_channel)
-            
-            # Combine channels
-            processed_samples = np.column_stack(processed_channels).flatten()
+            processed = []
+            for c in range(2):
+                processed.append(_spectral_subtract_channel_safe(samples[:, c], audio_segment.frame_rate, noise_factor))
+            samples_out = np.column_stack(processed).flatten()
         else:
-            processed_samples = _spectral_subtract_channel(samples, audio_segment.frame_rate, noise_factor)
-        
-        # Convert back to audio segment
-        processed_samples = processed_samples.astype(np.int16)
-        processed_audio = AudioSegment(
-            processed_samples.tobytes(),
+            samples_out = _spectral_subtract_channel_safe(samples, audio_segment.frame_rate, noise_factor)
+
+        samples_out = np.int16(np.clip(samples_out, -32768, 32767))
+
+        return AudioSegment(
+            samples_out.tobytes(),
             frame_rate=audio_segment.frame_rate,
             sample_width=audio_segment.sample_width,
             channels=audio_segment.channels
         )
-        
-        return processed_audio
-        
+
     except Exception as e:
         display_info(f"Error in spectral subtraction: {e}", "warning")
         return audio_segment
+
 
 
 def _spectral_subtract_channel(samples, sample_rate, noise_factor):
@@ -468,6 +488,9 @@ def _spectral_subtract_channel(samples, sample_rate, noise_factor):
     Apply spectral subtraction to a single channel
     """
     try:
+        # Convert to float64 for processing
+        samples = samples.astype(np.float64)
+
         # Estimate noise from the first 0.5 seconds (assuming it's relatively quiet)
         noise_duration = min(int(0.5 * sample_rate), len(samples) // 4)
         noise_sample = samples[:noise_duration]
@@ -479,7 +502,7 @@ def _spectral_subtract_channel(samples, sample_rate, noise_factor):
         # Process audio in overlapping windows
         window_size = 2048
         hop_size = window_size // 2
-        processed_samples = np.zeros_like(samples)
+        processed_samples = np.zeros_like(samples, dtype=np.float64)
         
         for i in range(0, len(samples) - window_size, hop_size):
             window = samples[i:i + window_size]
@@ -504,151 +527,184 @@ def _spectral_subtract_channel(samples, sample_rate, noise_factor):
                 noise_interp = noise_magnitude
             
             # Subtract noise spectrum
-            clean_magnitude = window_magnitude - noise_factor * noise_interp
+            clean_magnitude = window_magnitude.astype(np.float64) - noise_factor * noise_interp
             
             # Ensure magnitude doesn't go negative
-            clean_magnitude = np.maximum(clean_magnitude, 0.1 * window_magnitude)
+            clean_magnitude = np.maximum(clean_magnitude, 0.1 * window_magnitude.astype(np.float64))
             
             # Reconstruct signal
             clean_fft = clean_magnitude * np.exp(1j * window_phase)
             clean_window = np.real(np.fft.ifft(clean_fft))
             
-            # Overlap-add
-            processed_samples[i:i + window_size] += clean_window
+            # Overlap-add (with proper type casting)
+            processed_samples[i:i + window_size] = (processed_samples[i:i + window_size].astype(np.float64) + clean_window.astype(np.float64))
+        # Normalize to prevent clipping
+        max_val = np.max(np.abs(processed_samples))
+        if max_val > 0:
+            processed_samples = processed_samples / max_val * 0.95
+        
+        # Convert back to int16
+        processed_samples = np.clip(processed_samples, -32768, 32767).astype(np.int16)
         
         return processed_samples
         
     except Exception as e:
         display_info(f"Error in channel spectral subtraction: {e}", "warning")
-        return samples
+        return samples.astype(np.int16)
 
+def _spectral_subtract_channel_safe(samples, sr, noise_factor):
+    """
+    Safe spectral subtraction: never zeroes out full speech.
+    """
+
+    # FFT
+    fft = np.fft.rfft(samples)
+    mag = np.abs(fft)
+    phase = np.angle(fft)
+
+    # Estimate noise using the *lowest 10% energy frames* (much safer)
+    noise_est = np.percentile(mag, 10)
+
+    # Apply subtraction
+    clean_mag = mag - noise_factor * noise_est
+
+    # 🔥 Safety floor: never let magnitude drop below 20% of original
+    clean_mag = np.maximum(clean_mag, mag * 0.20)
+
+    # Reconstruct signal
+    clean_fft = clean_mag * np.exp(1j * phase)
+    cleaned = np.fft.irfft(clean_fft)
+
+    return cleaned
 
 def apply_high_pass_filter(audio_segment, cutoff_freq=80):
-    """
-    Apply high-pass filter to remove low-frequency noise
-    """
     try:
-        # Convert to numpy array
         samples = np.array(audio_segment.get_array_of_samples())
         sample_rate = audio_segment.frame_rate
-        
+
+        display_info(f"[HPF] Before filter: min={samples.min()}, max={samples.max()}", "info")
+
         if audio_segment.channels == 2:
             samples = samples.reshape((-1, 2))
-            # Process each channel
             processed_channels = []
-            for channel in range(2):
-                channel_data = samples[:, channel]
-                filtered = _apply_highpass_channel(channel_data, sample_rate, cutoff_freq)
+            for ch in range(2):
+                filtered = _apply_highpass_channel(samples[:, ch], sample_rate, cutoff_freq)
                 processed_channels.append(filtered)
             processed_samples = np.column_stack(processed_channels).flatten()
         else:
             processed_samples = _apply_highpass_channel(samples, sample_rate, cutoff_freq)
-        
-        # Convert back to audio segment
-        processed_samples = processed_samples.astype(np.int16)
+
+        display_info(f"[HPF] After filter: min={processed_samples.min()}, max={processed_samples.max()}", "info")
+
         processed_audio = AudioSegment(
-            processed_samples.tobytes(),
-            frame_rate=audio_segment.frame_rate,
+            processed_samples.astype(np.int16).tobytes(),
+            frame_rate=sample_rate,
             sample_width=audio_segment.sample_width,
             channels=audio_segment.channels
         )
-        
         return processed_audio
-        
+
     except Exception as e:
         display_info(f"Error in high-pass filter: {e}", "warning")
         return audio_segment
 
 
+
 def _apply_highpass_channel(samples, sample_rate, cutoff_freq):
     """
-    Apply high-pass filter to a single channel
+    High-pass for 1 channel (safe float32 version)
     """
     try:
-        # Design Butterworth high-pass filter
         nyquist = sample_rate / 2
-        normalized_cutoff = cutoff_freq / nyquist
-        
-        # Ensure cutoff frequency is valid
-        if normalized_cutoff >= 1.0:
-            normalized_cutoff = 0.9
-        
+        normalized_cutoff = min(max(cutoff_freq / nyquist, 0.0001), 0.99)
+
         b, a = signal.butter(4, normalized_cutoff, btype='high')
-        
-        # Apply filter
-        filtered_samples = signal.filtfilt(b, a, samples.astype(float))
-        
-        return filtered_samples.astype(np.int16)
-        
+
+        # Always float → stable filtering
+        filtered = signal.filtfilt(b, a, samples.astype(np.float32), padlen=100)
+
+        return filtered
+
     except Exception as e:
-        display_info(f"Error in channel high-pass filter: {e}", "warning")
+        display_info(f"Error in channel high-pass: {e}", "warning")
         return samples
 
 
 def reduce_noise_adaptive(audio_segment, reduction_strength=0.5):
-    """
-    Apply adaptive noise reduction based on audio characteristics
-    """
     try:
-        # Analyze audio to determine best noise reduction approach
         stats = analyze_audio_characteristics(audio_segment)
-        
-        processed_audio = audio_segment
-        
-        # Apply high-pass filter for low-frequency noise
-        if stats['dBFS'] < -30:  # Quiet audio, more aggressive filtering
-            processed_audio = apply_high_pass_filter(processed_audio, cutoff_freq=100)
-        else:
-            processed_audio = apply_high_pass_filter(processed_audio, cutoff_freq=80)
-        
-        # Apply spectral subtraction for general noise
+        display_info(f"[Adaptive] Input stats: dBFS={stats['dBFS']}, max_dBFS={stats['max_dBFS']}", "info")
+
+        processed = audio_segment
+
+        cutoff = 100 if stats['dBFS'] < -30 else 80
+        display_info(f"[Adaptive] Using HPF cutoff={cutoff}", "info")
+        processed = apply_high_pass_filter(processed, cutoff_freq=cutoff)
+
+        # Debug after HPF
+        mid = np.array(processed.get_array_of_samples())
+        display_info(f"[Adaptive] After HPF: min={mid.min()}, max={mid.max()}", "info")
+
         noise_factor = 1.5 + reduction_strength
-        processed_audio = reduce_noise_spectral_subtraction(processed_audio, noise_factor)
-        
-        # Normalize volume after noise reduction
-        processed_audio = normalize_audio(processed_audio)
-        
-        return processed_audio
-        
+        display_info(f"[Adaptive] Spectral subtraction noise_factor={noise_factor}", "info")
+
+        processed = reduce_noise_spectral_subtraction(processed, noise_factor)
+
+        # Debug after spectral subtraction
+        aft = np.array(processed.get_array_of_samples())
+        display_info(f"[Adaptive] After spectral subtraction: min={aft.min()}, max={aft.max()}", "info")
+
+        processed = normalize_audio(processed)
+
+        return processed
+
     except Exception as e:
         display_info(f"Error in adaptive noise reduction: {e}", "warning")
         return audio_segment
 
 
+
 def preprocess_audio_with_noise_reduction(audio_path, noise_reduction=True, reduction_strength=0.5):
-    """
-    Preprocess audio with optional noise reduction
-    
-    Args:
-        audio_path: Path to audio file
-        noise_reduction: Whether to apply noise reduction
-        reduction_strength: Strength of noise reduction (0.0 to 1.0)
-    
-    Returns:
-        Path to processed audio file
-    """
     try:
         if not noise_reduction:
             return audio_path
-        
+
         display_info("Applying noise reduction preprocessing...", "info")
-        
-        # Load audio
+
         audio = AudioSegment.from_file(audio_path)
-        
-        # Apply noise reduction
-        processed_audio = reduce_noise_adaptive(audio, reduction_strength)
-        
-        # Save processed audio to temporary file
-        processed_path = audio_path.replace('.', '_denoised.')
-        processed_audio.export(processed_path, format="wav")
-        
-        display_info(f"Noise reduction applied, saved to: {processed_path}", "success")
-        return processed_path
-        
+
+        # Debug original waveform stats
+        arr = np.array(audio.get_array_of_samples())
+        display_info(f"[Pre] Original waveform: min={arr.min()}, max={arr.max()}, dBFS={audio.dBFS}", "info")
+
+        processed = reduce_noise_adaptive(audio, reduction_strength)
+
+        out_path = audio_path.replace('.', '_denoised.')
+        processed.export(out_path, format="wav")
+
+        try:
+            processed_reload = AudioSegment.from_file(out_path)
+            entry = {
+                "stage": "noise_reduction",
+                "orig_len_ms": len(audio),
+                "proc_len_ms": len(processed_reload),
+                "len_delta_ms": len(processed_reload) - len(audio),
+                "orig_sha": _sha256_bytes(audio.raw_data) if hasattr(audio, "raw_data") else None,
+                "proc_sha": _sha256_bytes(processed_reload.raw_data) if hasattr(processed_reload, "raw_data") else None,
+                "reduction_strength": reduction_strength
+            }
+            _append_debug_log("debug_audio_trace_meta.json", entry)
+            display_info(f"Noise reduction applied, saved to: {out_path} (delta_ms={entry['len_delta_ms']})", "success")
+        except Exception as e:
+            display_info(f"Warning: could not reload denoised for verification: {e}", "warning")
+
+        display_info(f"Noise reduction applied, saved to: {out_path}", "success")
+        return out_path
+
     except Exception as e:
         display_info(f"Error in noise reduction preprocessing: {e}", "warning")
         return audio_path
+
 
 
 def split_audio(audio_path: str, chunk_length_ms: int = 30000) -> List[str]:
@@ -753,6 +809,15 @@ def split_audio(audio_path: str, chunk_length_ms: int = 30000) -> List[str]:
         
         # Remove duplicates and sort
         split_points = sorted(list(set(split_points)))
+        # write split points for debug and keep original audio length
+        try:
+            sp_log = {"audio_path": audio_path, "orig_length_ms": len(audio), "split_points": split_points}
+            with open("debug_split_points.json", "w") as fh:
+                json.dump(sp_log, fh, indent=2)
+            display_info(f"[DEBUG] wrote debug_split_points.json ({len(split_points)-1} chunks)", "debug")
+        except Exception as e:
+            display_info(f"[DEBUG] could not write split debug: {e}", "warning")
+
         
         display_info(f"Found {len(split_points)-1} potential chunks from split points", "debug")
         
@@ -816,14 +881,13 @@ def split_audio(audio_path: str, chunk_length_ms: int = 30000) -> List[str]:
             if chunk_length_ok and chunk_audio_ok:
                 temp_file = f"temp_chunk_{chunk_count}.wav"
                 try:
-                    chunk.export(
-                        temp_file,
-                        format="wav",
-                        parameters=["-ac", "1", "-ar", "16000"]
-                    )
-                    temp_files.append(temp_file)
-                    chunk_count += 1
-                    display_info(f"✓ Created chunk {chunk_count}: {temp_file} ({chunk_duration:.1f}s)", "debug")
+                    ok = _export_and_verify(chunk, temp_file, expected_len_ms=len(chunk), start_ms=start, end_ms=end)
+                    if ok:
+                        temp_files.append(temp_file)
+                        chunk_count += 1
+                        display_info(f"✓ Created chunk {chunk_count}: {temp_file} ({chunk_duration:.1f}s)", "debug")
+                    else:
+                        display_info(f"Error exporting chunk {i}: see debug_chunk_exports.json", "error")
                 except Exception as e:
                     display_info(f"Error exporting chunk {i}: {e}", "error")
         
@@ -949,164 +1013,577 @@ def process_chunk(chunk_path: str) -> str:
         display_info(f"\nError processing chunk {chunk_path}: {str(e)}", "error")
         return ""
 
-def transcribe_audio(audio_path: str, noise_reduction: bool = False, reduction_strength: float = 0.5) -> str:
-    """Transcribe audio using optimized single-threaded processing with optional noise reduction."""
+def transcribe_audio_with_timestamps(audio_path: str, video_url: str = "", noise_reduction: bool = False, reduction_strength: float = 0.5) -> tuple:
+    """Transcribe audio with proper timestamps and structured output."""
+    def _safe_to_float(x, default=None):
+        try:
+            if x is None:
+                return default
+            return float(x)
+        except Exception:
+            return default
+
     if not os.path.exists(audio_path):
-        return "File not found"
-    
+        return "File not found", []
+
     try:
-        # Apply noise reduction preprocessing if requested
+        # Apply noise reduction if requested
         if noise_reduction:
             audio_path = preprocess_audio_with_noise_reduction(audio_path, noise_reduction, reduction_strength)
-        
-        # Validate WAV file format
+
+        # Load and validate audio
         audio = AudioSegment.from_file(audio_path)
-        
-        # Check if audio is valid
+
         if len(audio) == 0:
-            return "Error: Empty audio file"
-            
-        # Ensure correct audio format
+            return "Error: Empty audio file", []
+
+        # Convert to required format (16kHz mono)
+        temp_converted = None
         if audio.channels != 1 or audio.frame_rate != 16000:
             display_info("\nConverting audio to required format (16kHz mono)...", "info")
             audio = audio.set_frame_rate(16000).set_channels(1)
-            temp_path = "temp_converted.wav"
-            audio.export(temp_path, format="wav", parameters=["-ac", "1", "-ar", "16000"])
-            audio_path = temp_path
-        
-        if len(audio) > 30000:  # If audio is longer than 30 seconds
-            # Use larger chunks for better efficiency in single-threaded mode
-            chunk_length = 60000 if torch.cuda.is_available() else 45000  # 60s for GPU, 45s for CPU
-            temp_files = split_audio(audio_path, chunk_length)
-            transcriptions = []
-            
-            display_info("\nTranscribing audio chunks sequentially...", "info")
-            
-            # Process chunks sequentially with progress bar
-            for i, temp_file in enumerate(tqdm(temp_files, desc="Processing chunks", unit="chunk")):
+            temp_converted = "temp_converted.wav"
+            audio.export(temp_converted, format="wav", parameters=["-ac", "1", "-ar", "16000"])
+            audio_path = temp_converted
+            # reload to ensure metadata consistent
+            audio = AudioSegment.from_file(audio_path)
+
+        segments = []
+        audio_duration_ms = len(audio)
+        transcriptions = []
+
+        # Short audio path (direct)
+        if audio_duration_ms <= 30000:
+            display_info("\nTranscribing short audio with timestamps...", "info")
+            try:
+                result = transcriber(audio_path, return_timestamps=True)
+            except Exception as e:
+                display_info(f"Transcriber failed for short audio: {e}", "error")
+                result = None
+
+            if not result or not isinstance(result, dict):
+                # fallback: raw text only if possible
+                text = ""
+                if isinstance(result, dict):
+                    text = (result.get("text") or "").strip()
+                return text, []
+
+            raw_text = (result.get('text') or "").strip()
+            chunk_list = result.get('chunks') or result.get('segments') or []
+
+            for idx_chunk_info, chunk_info in enumerate(chunk_list or []):
+                # reuse robust timestamp extraction (same logic as long path)
+                timestamp = None
+                if isinstance(chunk_info, dict):
+                    timestamp = chunk_info.get('timestamp') or [chunk_info.get('start'), chunk_info.get('end')]
+                elif isinstance(chunk_info, (list, tuple)) and len(chunk_info) >= 1:
+                    timestamp = chunk_info[:2]
+
+                start_s = end_s = None
+                if isinstance(timestamp, (list, tuple)):
+                    start_s = _safe_to_float(timestamp[0], default=None)
+                    end_s = _safe_to_float(timestamp[1] if len(timestamp) > 1 else None, default=None)
+                else:
+                    start_s = _safe_to_float(chunk_info.get('start') if isinstance(chunk_info, dict) else None, default=None)
+                    end_s = _safe_to_float(chunk_info.get('end') if isinstance(chunk_info, dict) else None, default=None)
+
+                if start_s is None and end_s is None:
+                    start_s = 0.0
+                    end_s = audio_duration_ms / 1000.0
+                else:
+                    if start_s is None:
+                        start_s = max(0.0, end_s - 2.0)
+                    if end_s is None:
+                        end_s = min(audio_duration_ms / 1000.0, start_s + 2.0)
+
+                seg_text = ""
+                if isinstance(chunk_info, dict):
+                    seg_text = (chunk_info.get('text') or "").strip()
+                elif isinstance(chunk_info, (list, tuple)) and len(chunk_info) >= 3:
+                    seg_text = str(chunk_info[2]).strip()
+
+                if seg_text:
+                    segments.append({
+                        "start": round(start_s, 1),
+                        "end": round(end_s, 1),
+                        "text": seg_text
+                    })
+
+            # cleanup converted temp
+            if temp_converted and os.path.exists(temp_converted):
+                try: os.remove(temp_converted)
+                except: pass
+
+            return raw_text, segments
+
+        # Long audio path (chunked)
+        chunk_length = 60000 if torch.cuda.is_available() else 45000
+        temp_files = split_audio(audio_path, chunk_length)
+        # Try to map temp_files order to split_points from debug_split_points.json
+        chunk_metadata = []
+        try:
+            if os.path.exists("debug_split_points.json"):
+                with open("debug_split_points.json", "r") as fh:
+                    sp = json.load(fh)
+                    split_pts = sp.get("split_points", [])
+                # pair each temp file index i with (split_pts[i], split_pts[i+1])
+                for i, tf in enumerate(temp_files):
+                    try:
+                        s = int(split_pts[i])
+                        e = int(split_pts[i+1])
+                    except Exception:
+                        s = None; e = None
+                    chunk_metadata.append({"path": tf, "start_ms": s, "end_ms": e})
+            else:
+                # unknown mapping, fill with None; we'll fallback to current_time_ms
+                for tf in temp_files:
+                    chunk_metadata.append({"path": tf, "start_ms": None, "end_ms": None})
+        except Exception:
+            for tf in temp_files:
+                chunk_metadata.append({"path": tf, "start_ms": None, "end_ms": None})
+
+        display_info("\nTranscribing audio chunks sequentially with timestamps...", "info")
+
+        current_time_ms = 0  # Initialize before loop
+
+        # ---- BEGIN: enhanced debug loop (replaces previous loop) ----
+        for i, temp_file in enumerate(tqdm(temp_files, desc="Processing chunks", unit="chunk")):
+            # get metadata if available
+            meta = chunk_metadata[i] if i < len(chunk_metadata) else {"path": temp_file, "start_ms": None, "end_ms": None}
+            chunk_start_ms = meta.get("start_ms")
+            chunk_end_ms = meta.get("end_ms")
+
+            # quick debug entry for this chunk
+            try:
+                _append_json_line("debug_transcode_flow.json", {
+                    "event": "chunk_loop_start",
+                    "index": i,
+                    "temp_file": temp_file,
+                    "meta_start_ms": chunk_start_ms,
+                    "meta_end_ms": chunk_end_ms,
+                    "current_time_ms_before": current_time_ms
+                })
+            except Exception:
+                pass
+
+            # ensure temp file exists
+            if not os.path.exists(temp_file):
+                display_info(f"[DEBUG] temp_file missing: {temp_file}", "warning")
+                # advance timeline using metadata if available, else best-effort fallback
+                if chunk_end_ms is not None and chunk_start_ms is not None:
+                    current_time_ms = int(chunk_end_ms)
+                else:
+                    current_time_ms += chunk_length
+                continue
+
+            # load the chunk ONCE
+            try:
+                chunk_audio = AudioSegment.from_file(temp_file)
+            except Exception as e:
+                display_info(f"[DEBUG] Failed to load chunk {i}: {temp_file} -> {e}", "error")
+                # advance and continue
+                if chunk_end_ms is not None and chunk_start_ms is not None:
+                    current_time_ms = int(chunk_end_ms)
+                else:
+                    current_time_ms += chunk_length
                 try:
-                    # Process chunk
-                    text = process_chunk(temp_file)
-                    if text:
-                        transcriptions.append(text)
-                    
-                    # Clear CUDA cache after each chunk to prevent memory buildup
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
-                    
-                except Exception as e:
-                    display_info(f"\nError processing chunk {i+1}: {str(e)}", "error")
-                finally:
-                    # Clean up temporary file
-                    if os.path.exists(temp_file):
+                    os.remove(temp_file)
+                except Exception:
+                    pass
+                continue
+
+            exported_len_ms = len(chunk_audio)
+
+            # determine expected duration using metadata if available
+            if chunk_start_ms is not None and chunk_end_ms is not None:
+                expected_duration_ms = int(chunk_end_ms) - int(chunk_start_ms)
+                chunk_duration_ms = expected_duration_ms
+                # log mismatch if any
+                if abs(exported_len_ms - expected_duration_ms) != 0:
+                    display_info(
+                        f"[DEBUG] Chunk exported length mismatch at idx {i}: exported={exported_len_ms}ms "
+                        f"expected={expected_duration_ms}ms (delta={exported_len_ms-expected_duration_ms}ms)",
+                        "warning"
+                    )
+                    _append_json_line("debug_chunk_mismatch.json", {
+                        "index": i,
+                        "temp_file": temp_file,
+                        "exported_len_ms": exported_len_ms,
+                        "expected_len_ms": expected_duration_ms,
+                        "delta_ms": exported_len_ms - expected_duration_ms,
+                        "meta_start_ms": chunk_start_ms,
+                        "meta_end_ms": chunk_end_ms
+                    })
+            else:
+                chunk_duration_ms = exported_len_ms
+                # log no-meta chunks
+                _append_json_line("debug_chunk_no_meta.json", {
+                    "index": i,
+                    "temp_file": temp_file,
+                    "exported_len_ms": exported_len_ms,
+                    "note": "no metadata for this chunk"
+                })
+
+            chunk_duration_s = chunk_duration_ms / 1000.0
+
+            # skip silent/empty chunks but advance timeline correctly
+            try:
+                if chunk_audio.frame_count() == 0 or getattr(chunk_audio, "rms", None) == 0:
+                    display_info(f"[DEBUG] Skipping empty/silent chunk {i}: {temp_file}", "warning")
+                    if chunk_end_ms is not None and chunk_start_ms is not None:
+                        current_time_ms = int(chunk_end_ms)
+                    else:
+                        current_time_ms += chunk_duration_ms
+                    try:
                         os.remove(temp_file)
-            
-            # Final cleanup
-            if torch.cuda.is_available():
+                    except Exception:
+                        pass
+                    continue
+            except Exception:
+                # conservative skip if any failure reading chunk properties
+                current_time_ms += chunk_duration_ms
+                try:
+                    os.remove(temp_file)
+                except Exception:
+                    pass
+                continue
+
+            # transcribe with retry
+            result = None
+            try:
+                result = transcriber(temp_file, return_timestamps=True)
+            except Exception as e_trans:
+                display_info(f"[DEBUG] Transcriber raised on chunk {i} (retrying once): {e_trans}", "warning")
+                try:
+                    result = transcriber(temp_file, return_timestamps=True)
+                except Exception as e_retry:
+                    display_info(f"Transcriber failed on chunk {i} after retry: {e_retry}", "error")
+                    if chunk_end_ms is not None and chunk_start_ms is not None:
+                        current_time_ms = int(chunk_end_ms)
+                    else:
+                        current_time_ms += chunk_duration_ms
+                    try:
+                        os.remove(temp_file)
+                    except Exception:
+                        pass
+                    continue
+
+            if result is None or not isinstance(result, dict):
+                display_info(f"[DEBUG] transcriber returned unexpected for chunk {i}: {type(result)}", "warning")
+                if chunk_end_ms is not None and chunk_start_ms is not None:
+                    current_time_ms = int(chunk_end_ms)
+                else:
+                    current_time_ms += chunk_duration_ms
+                try:
+                    os.remove(temp_file)
+                except Exception:
+                    pass
+                continue
+
+            # log transcriber summary for debug (first few internal segments)
+            try:
+                _append_json_line("debug_transcriber_results.json", {
+                    "index": i,
+                    "temp_file": temp_file,
+                    "result_keys": list(result.keys()),
+                    "text_len": len(result.get("text", "") or ""),
+                    "first_segments": (result.get("chunks") or result.get("segments") or [])[:5]
+                })
+            except Exception:
+                pass
+
+            # collect chunk-level text
+            chunk_text = (result.get('text') or "").strip()
+            if chunk_text:
+                transcriptions.append(chunk_text)
+
+            # helper to normalize units heuristically (ms -> s if value looks large)
+            def _normalize_time_value(v, chunk_dur_s):
+                if v is None:
+                    return None
+                try:
+                    vv = float(v)
+                    # if value much larger than chunk duration (e.g., > chunk_dur_s*2) and >100 => likely milliseconds
+                    if vv > max(chunk_dur_s * 2.0, 100.0):
+                        return vv / 1000.0
+                    return vv
+                except Exception:
+                    return None
+
+            # iterate internal segments/chunks returned by transcriber
+            chunk_list = result.get('chunks') or result.get('segments') or []
+            if chunk_list and isinstance(chunk_list, (list, tuple)):
+                for idx_chunk_info, chunk_info in enumerate(chunk_list):
+                    if chunk_info is None:
+                        display_info(f"[DEBUG] chunk_info None in chunk {i} idx {idx_chunk_info}", "warning")
+                        continue
+
+                    # robust timestamp extraction
+                    timestamp = None
+                    if isinstance(chunk_info, dict):
+                        timestamp = chunk_info.get('timestamp') or [chunk_info.get('start'), chunk_info.get('end')]
+                    elif isinstance(chunk_info, (list, tuple)) and len(chunk_info) >= 1:
+                        timestamp = chunk_info[:2]
+
+                    start_s = end_s = None
+                    if isinstance(timestamp, (list, tuple)):
+                        start_s = _safe_to_float(timestamp[0], default=None)
+                        end_s = _safe_to_float(timestamp[1] if len(timestamp) > 1 else None, default=None)
+                    elif isinstance(timestamp, (int, float, str)):
+                        start_s = _safe_to_float(timestamp, default=None)
+
+                    # explicit dict keys fallback
+                    if start_s is None and isinstance(chunk_info, dict):
+                        start_s = _safe_to_float(chunk_info.get('start'), default=None)
+                    if end_s is None and isinstance(chunk_info, dict):
+                        end_s = _safe_to_float(chunk_info.get('end'), default=None)
+
+                    # normalize units (ms -> s) heuristically
+                    start_s = _normalize_time_value(start_s, chunk_duration_s)
+                    end_s = _normalize_time_value(end_s, chunk_duration_s)
+
+                    # fallback to full-chunk range if missing
+                    if start_s is None and end_s is None:
+                        display_info(f"[DEBUG] Missing timestamps in inner segment chunk {i}:{idx_chunk_info}", "warning")
+                        start_s = 0.0
+                        end_s = chunk_duration_s
+                    else:
+                        if start_s is None and end_s is not None:
+                            start_s = max(0.0, end_s - min(2.0, chunk_duration_s))
+                        if end_s is None and start_s is not None:
+                            end_s = min(chunk_duration_s, start_s + min(2.0, chunk_duration_s))
+
+                    # final cast and guard
+                    start_s = _safe_to_float(start_s, default=0.0)
+                    end_s = _safe_to_float(end_s, default=chunk_duration_s)
+                    if end_s < start_s:
+                        start_s, end_s = end_s, start_s
+
+                    # extract text string
+                    seg_text = ""
+                    if isinstance(chunk_info, dict):
+                        seg_text = (chunk_info.get('text') or "").strip()
+                    elif isinstance(chunk_info, (list, tuple)) and len(chunk_info) >= 3:
+                        seg_text = str(chunk_info[2]).strip()
+
+                    if seg_text:
+                        # compute absolute times using metadata baseline if present, else current_time_ms
+                        base_time_ms = chunk_start_ms if (chunk_start_ms is not None) else current_time_ms
+                        absolute_start = base_time_ms / 1000.0 + start_s
+                        absolute_end = base_time_ms / 1000.0 + end_s
+
+                        segments.append({
+                            "start": round(absolute_start, 1),
+                            "end": round(absolute_end, 1),
+                            "text": seg_text
+                        })
+            else:
+                # fallback: whole chunk text if available
+                if chunk_text:
+                    if chunk_start_ms is not None:
+                        absolute_start = chunk_start_ms / 1000.0
+                        absolute_end = chunk_end_ms / 1000.0 if chunk_end_ms is not None else (chunk_start_ms / 1000.0 + chunk_duration_s)
+                    else:
+                        absolute_start = current_time_ms / 1000.0
+                        absolute_end = current_time_ms / 1000.0 + chunk_duration_s
+
+                    segments.append({
+                        "start": round(absolute_start, 1),
+                        "end": round(absolute_end, 1),
+                        "text": chunk_text
+                    })
+
+            # Advance timeline: prefer metadata baseline (avoid cumulative drift) if available
+            if chunk_end_ms is not None and chunk_start_ms is not None:
+                current_time_ms = int(chunk_end_ms)
+            else:
+                current_time_ms += chunk_duration_ms
+
+            # final per-chunk debug summary
+            try:
+                _append_json_line("debug_transcode_flow.json", {
+                    "event": "chunk_loop_end",
+                    "index": i,
+                    "temp_file": temp_file,
+                    "exported_len_ms": exported_len_ms,
+                    "used_baseline_start_ms": chunk_start_ms is not None,
+                    "current_time_ms_after": current_time_ms,
+                    "segments_count_now": len(segments)
+                })
+            except Exception:
+                pass
+
+            # GPU cleanup and remove temp file
+            if ('torch' in globals()) and getattr(__import__('importlib').import_module('torch'), 'cuda', None) and torch.cuda.is_available():
                 torch.cuda.empty_cache()
-                gc.collect()  # Add garbage collection
-            
-            # Clean up temporary converted file if it exists
-            if os.path.exists("temp_converted.wav"):
-                os.remove("temp_converted.wav")
-                
-            return " ".join(transcriptions).strip()
-        else:
-            display_info("\nTranscribing audio...", "info")
-            result = process_chunk(audio_path)
-            
-            # Clean up temporary converted file if it exists
-            if os.path.exists("temp_converted.wav"):
-                os.remove("temp_converted.wav")
-                
-            return result
-            
+            try:
+                os.remove(temp_file)
+            except Exception:
+                pass
+        # ---- END enhanced debug loop ----
+
+        # cleanup converted temp
+        if temp_converted and os.path.exists(temp_converted):
+            try:
+                os.remove(temp_converted)
+            except Exception:
+                pass
+
+        # DEBUG BEFORE RETURN
+        try:
+            display_info(f"[DEBUG-FINAL] Total transcriptions collected: {len(transcriptions)}", "info")
+            display_info(f"[DEBUG-FINAL] Total segments collected: {len(segments)}", "info")
+            display_info(f"[DEBUG-FINAL] Final current_time_ms: {current_time_ms}", "info")
+            if segments:
+                last_seg = segments[-1]
+                display_info(
+                    f"[DEBUG-FINAL] Last segment => start: {last_seg.get('start')}, "
+                    f"end: {last_seg.get('end')}, text_len: {len(last_seg.get('text',''))}",
+                    "info",
+                )
+        except Exception as e_debug_final:
+            display_info(f"[DEBUG-FINAL] Debug printing failed: {e_debug_final}", "warning")
+
+        # RETURN (unchanged logic)
+        full_text = " ".join(transcriptions).strip() if transcriptions else ""
+        return full_text, segments
+
     except Exception as e:
-        display_info(f"\nError reading audio file: {str(e)}", "error")
-        return f"Error: Could not process audio file - {str(e)}"
+        display_info(f"Error transcribing audio: {str(e)}", "error")
+        return f"Error: {str(e)}", []
+
+
+def export_to_json(output_file: str, video_url: str = "", title: str = "", segments: list = []) -> None:
+    """
+    Export transcription segments to JSON format with correct structure.
+    Format:
+    [
+      {
+        "link_video": "...",
+        "title": "...",
+        "start": 11.8,
+        "end": 16.7,
+        "text": "..."
+      }
+    ]
+    """
+    try:
+        # Transform segments into the requested format
+        formatted_segments = []
+        
+        for segment in segments:
+            formatted_segment = {
+                "link_video": video_url if video_url else "",
+                "title": title if title else "",
+                "start": segment.get("start", 0),
+                "end": segment.get("end", 0),
+                "text": segment.get("text", "")
+            }
+            formatted_segments.append(formatted_segment)
+        
+        # Write JSON file
+        with open(output_file, 'w', encoding='utf-8') as f:
+            json.dump(formatted_segments, f, ensure_ascii=False, indent=2)
+        
+        display_info(f"✓ JSON exported successfully: {output_file}", "success")
+        
+    except Exception as e:
+        display_info(f"Error exporting to JSON: {str(e)}", "error")
 
 def extract_audio_from_video(video_path: str, output_folder: str = "audio") -> str:
-    """Extract audio from video file using ffmpeg directly."""
+    """Extract audio from video file using ffmpeg directly (safer checks)."""
     try:
+        os.makedirs(output_folder, exist_ok=True)
         base_name = os.path.splitext(os.path.basename(video_path))[0]
         temp_wav_path = os.path.join(output_folder, f"{base_name}_converted_temp.wav")
         final_wav_path = os.path.join(output_folder, f"{base_name}.wav")
-        
+
         display_info(f"\nExtracting audio from {os.path.basename(video_path)}...", "info")
-        # Use ffmpeg directly to extract audio
+
+        # map first audio stream explicitly; -map may help avoid selecting a silent stream
         command = [
-            'ffmpeg', '-i', video_path,
-            '-vn',  # No video
-            '-acodec', 'pcm_s16le',  # PCM 16-bit
-            '-ar', '16000',  # 16kHz sample rate
-            '-ac', '1',  # Mono
-            '-y',  # Overwrite output file if exists
+            'ffmpeg', '-hide_banner', '-loglevel', 'warning',
+            '-i', video_path,
+            '-map', '0:a:0',   # explicitly select first audio stream if present
+            '-acodec', 'pcm_s16le',
+            '-ar', '16000',
+            '-ac', '1',
+            '-y',
             temp_wav_path
         ]
-        
-        subprocess.run(command, check=True, capture_output=True)
-        
-        # Process the extracted audio for volume
-        audio = AudioSegment.from_file(temp_wav_path)
+
+        proc = subprocess.run(command, capture_output=True, text=True)
+        # check ffmpeg return code
+        if proc.returncode != 0:
+            display_info(f"ffmpeg failed extracting audio: {proc.stderr.strip()}", "error")
+            return None
+
+        # quick heuristic: if ffmpeg stderr doesn't mention an audio stream, bail out
+        # (we used -loglevel warning so minimal messages)
+        if "Stream #0" in proc.stderr and "Audio:" not in proc.stderr:
+            display_info("No audio stream detected by ffmpeg.", "error")
+            # cleanup temp if created
+            if os.path.exists(temp_wav_path):
+                os.remove(temp_wav_path)
+            return None
+
+        # Load extracted file and check it's not silent / corrupted
+        try:
+            audio = AudioSegment.from_file(temp_wav_path)
+        except Exception as e:
+            display_info(f"Failed to load extracted audio: {e}", "error")
+            if os.path.exists(temp_wav_path):
+                os.remove(temp_wav_path)
+            return None
+
+        # If audio is silent/unreadable, stop here
+        if audio.dBFS == float("-inf") or audio.max == 0:
+            display_info("Extracted audio appears silent or unreadable. Aborting.", "error")
+            if os.path.exists(temp_wav_path):
+                os.remove(temp_wav_path)
+            return None
+
+        # Normalize safely
         audio = normalize_audio(audio)
-        audio.export(temp_wav_path, format="wav")
-        
-        # Check if speed optimization is needed
-        duration_ms = len(audio)
-        if duration_ms > 10 * 60 * 1000:  # If longer than 10 minutes
-            display_info("File is longer than 10 minutes. Attempting speed optimization...", "info")
-            optimal_speed = find_optimal_audio_speed(temp_wav_path)
-            
-            if optimal_speed > 1.001:  # Use small tolerance for floating point comparison
-                display_info(f"Optimal speed {optimal_speed:.2f}x identified", "success")
-                # Create sped-up version
-                try:
-                    ffmpeg_command = [
-                        'ffmpeg', '-i', temp_wav_path,
-                        '-filter:a', f'atempo={optimal_speed}',
-                        '-vn', '-y', final_wav_path
-                    ]
-                    subprocess.run(ffmpeg_command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    display_info(f"Created sped-up version: {os.path.basename(final_wav_path)}", "success")
-                    
-                    # Clean up temp file
-                    if os.path.exists(temp_wav_path):
-                        os.remove(temp_wav_path)
-                    
-                    return final_wav_path
-                except Exception as e:
-                    display_info(f"Error creating sped-up version: {str(e)}", "error")
-                    display_info("Falling back to 1.0x version", "warning")
-            else:
-                display_info(f"No speed increase needed (optimal speed: {optimal_speed:.2f}x)", "info")
-        
-        # If no speed optimization needed or failed, rename temp file to final
-        os.rename(temp_wav_path, final_wav_path)
+        # export to final path
+        audio.export(final_wav_path, format="wav")
+
+        # remove temp if exists
+        if os.path.exists(temp_wav_path):
+            try:
+                os.remove(temp_wav_path)
+            except Exception:
+                pass
+
         display_info("Audio extracted and normalized successfully", "success")
         return final_wav_path
-        
+
     except Exception as e:
         display_info(f"\nError extracting audio from {video_path}: {str(e)}", "error")
+        # try cleanup
+        try:
+            if os.path.exists(temp_wav_path):
+                os.remove(temp_wav_path)
+        except Exception:
+            pass
         return None
 
-def check_and_adjust_volume(audio: AudioSegment, min_dBFS: float = -30.0) -> AudioSegment:
+
+def check_and_adjust_volume(audio: AudioSegment, min_dBFS: float = -30.0, max_boost: float = 15.0) -> AudioSegment:
     """
-    Check if audio volume is too low and adjust it if necessary.
-    
-    Args:
-        audio (AudioSegment): The audio segment to check
-        min_dBFS (float): Minimum acceptable dBFS level (default: -30.0)
-        
-    Returns:
-        AudioSegment: Adjusted audio segment if needed
+    Check if audio volume is too low and adjust it if necessary (safe).
+    Caps the maximum boost to avoid amplifying noise infinitely.
     """
     try:
+        # Guard against unreadable/silent audio
+        if audio.dBFS == float("-inf") or audio.max == 0:
+            display_info("Audio is silent or unreadable; skipping volume adjustment.", "warning")
+            return audio
+
         current_dBFS = audio.dBFS
         if current_dBFS < min_dBFS:
-            display_info(f"\nAudio volume too low ({current_dBFS:.1f} dBFS). Adjusting to minimum level...", "info")
-            # Calculate how much we need to increase the volume
-            increase_by = min_dBFS - current_dBFS
-            # Apply the increase
+            increase_by = min(min_dBFS - current_dBFS, max_boost)
+            display_info(f"\nAudio volume too low ({current_dBFS:.1f} dBFS). Increasing by {increase_by:.1f} dB...", "info")
             adjusted_audio = audio.apply_gain(increase_by)
             display_info(f"Volume adjusted to {adjusted_audio.dBFS:.1f} dBFS", "info")
             return adjusted_audio
@@ -1115,34 +1592,61 @@ def check_and_adjust_volume(audio: AudioSegment, min_dBFS: float = -30.0) -> Aud
         display_info(f"\nError checking audio volume: {str(e)}", "error")
         return audio
 
+
 def normalize_audio(audio: AudioSegment, target_dBFS: float = -20.0) -> AudioSegment:
     """
-    Normalize audio to a target dBFS level.
-    
-    Args:
-        audio (AudioSegment): The audio segment to normalize
-        target_dBFS (float): Target dBFS level (default: -20.0, which is a good level for speech)
-        
-    Returns:
-        AudioSegment: Normalized audio segment
+    Normalize audio to a target dBFS level safely.
+    Uses pydub.effects.normalize then adjusts to target with caps and clipping checks.
     """
     try:
-        # First check if volume is too low and adjust if necessary
-        audio = check_and_adjust_volume(audio)
+
+        # debug before normalize
+        try:
+            entry = {"stage": "normalize_before", "len_ms": len(audio), "dBFS": audio.dBFS, "sha": _sha256_bytes(audio.raw_data) if hasattr(audio, "raw_data") else None}
+            _append_debug_log("debug_audio_trace_meta.json", entry)
+        except Exception:
+            pass
+
+        # Guard for silent/unreadable audio
+        if audio.dBFS == float("-inf") or audio.max == 0:
+            display_info("Audio is silent or unreadable; skipping normalization.", "warning")
+            return audio
+
+        # First, a safe gentle volume fix if very quiet
+        audio = check_and_adjust_volume(audio, min_dBFS=-40.0, max_boost=12.0)
+
+        # Use pydub normalize to bring peaks to 0 dBFS (internal), then leave some headroom
+        normalized = effects.normalize(audio)
+
+        # Add a slight headroom to avoid clipping (e.g. -1 dB)
+        normalized = normalized.apply_gain(-1.0)
+
+        # Now adjust to the target RMS/dBFS (target_dBFS) but cap the change
+        # compute difference
+        if normalized.dBFS == float("-inf"):
+            display_info("After normalize, audio dBFS is still -inf; skipping further gain.", "warning")
+            return normalized
+
+        change_in_dBFS = target_dBFS - normalized.dBFS
+        # cap to avoid huge swings
+        change_in_dBFS = max(min(change_in_dBFS, 12.0), -12.0)
+        normalized = normalized.apply_gain(change_in_dBFS)
+
+        # Quick clipping check using sample width and peak
+        peak = normalized.max  # max sample value
+        max_possible = (2 ** (8 * normalized.sample_width - 1)) - 1
+        if peak >= max_possible:
+            display_info("Clipping detected after normalization; reducing gain by 1dB.", "warning")
+            normalized = normalized.apply_gain(-1.0)
         
-        # Calculate the difference between current and target dBFS
-        change_in_dBFS = target_dBFS - audio.dBFS
-        
-        # Apply the change
-        normalized_audio = audio.apply_gain(change_in_dBFS)
-        
-        # Ensure the audio doesn't clip
-        if normalized_audio.max_dBFS > 0:
-            # If audio would clip, reduce gain to prevent clipping
-            reduction = normalized_audio.max_dBFS
-            normalized_audio = normalized_audio.apply_gain(-reduction)
-        
-        return normalized_audio
+        # debug after normalize
+        try:
+            entry = {"stage": "normalize_after", "len_ms": len(normalized), "dBFS": normalized.dBFS, "sha": _sha256_bytes(normalized.raw_data) if hasattr(normalized, "raw_data") else None}
+            _append_debug_log("debug_audio_trace_meta.json", entry)
+        except Exception:
+            pass
+
+        return normalized
     except Exception as e:
         display_info(f"\nError normalizing audio: {str(e)}", "error")
         return audio
@@ -1252,57 +1756,107 @@ def track_temp_files(action: str, file_path: str = None) -> None:
         track_temp_files.temp_files = set()
         track_temp_files.processed_files = set()
 
-def convert_to_wav(input_folder: str, output_folder: str) -> list[str]:
+from pathlib import Path
+from typing import List
+from pydub import AudioSegment
+import os
+from tqdm import tqdm
+import shutil
+
+def convert_to_wav(input_folder: str, output_folder: str) -> List[str]:
     """
     Convert files to WAV format with optimized settings.
-    Returns list of files that need processing.
+    Returns list of absolute file paths (WAV) that need processing.
     """
-    files = [f for f in os.listdir(input_folder) if os.path.isfile(os.path.join(input_folder, f))]
+    input_dir = Path(input_folder)
+    output_dir = Path(output_folder)
+    input_dir.mkdir(parents=True, exist_ok=True)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # check ffmpeg available (pydub requires it)
+    if shutil.which("ffmpeg") is None and shutil.which("ffmpeg.exe") is None:
+        display_info("FFmpeg not found in PATH. Audio conversion may fail.", "warning")
+
+    files = [p for p in input_dir.iterdir() if p.is_file()]
     if not files:
         display_info("\nNo files found in the audio folder.", "warning")
         return []
 
-    display_info(f"\nFound {len(files)} files in '{input_folder}'", "info")
+    display_info(f"\nFound {len(files)} files in '{input_dir}'", "info")
     display_info("Checking files for conversion...", "info")
-    files_to_process = []
-    
-    for file_name in tqdm(files, desc="Checking files"):
-        # Check if file has already been processed
-        is_converted, is_transcribed = check_file_status(file_name, output_folder)
-        
+
+    files_to_process: List[str] = []
+
+    for p in tqdm(files, desc="Checking files"):
+        file_name = p.name
+        # check status using the basename or other logic — keep using your check_file_status
+        is_converted, is_transcribed = check_file_status(file_name, str(output_dir))
+
         if is_transcribed:
             display_info(f"\nFile {file_name} has already been fully processed.", "info")
-            # Still process the file to allow user interaction
-            audio_path = os.path.join(input_folder, file_name)
-            process_single_file(audio_path, file_name, output_folder, False, 0.5, False)
+            # If you truly want to skip further processing, uncomment next line:
+            # continue
+            # Otherwise you may still call process_single_file for user interaction
+            try:
+                audio_path = str(p.resolve())
+                process_single_file(audio_path, file_name, str(output_dir), False, 0.5, False)
+            except Exception as e:
+                display_info(f"Error while re-processing {file_name}: {e}", "error")
             continue
-            
-        file_path = os.path.join(input_folder, file_name)
-        if file_name.endswith(".mp4"):
-            display_info(f"\nConverting video file: {file_name}", "info")
-            audio_path = extract_audio_from_video(file_path)
-            if audio_path:
-                track_temp_files('create', audio_path)
-                files_to_process.append(os.path.basename(audio_path))
-        elif not file_name.endswith(".wav"):
-            display_info(f"\nConverting audio file: {file_name}", "info")
-            audio = AudioSegment.from_file(file_path)
-            # Normalize audio volume
-            audio = normalize_audio(audio)
-            wav_file_path = os.path.splitext(file_path)[0] + ".wav"
-            audio.export(
-                wav_file_path,
-                format="wav",
-                parameters=["-ac", "1", "-ar", "16000"]
-            )
-            track_temp_files('create', wav_file_path)
-            files_to_process.append(os.path.basename(wav_file_path))
-        else:
-            # If it's already a WAV file, just add it to the list
-            files_to_process.append(file_name)
-    
+
+        try:
+            suffix = p.suffix.lower()
+            if suffix == ".mp4" or suffix in {".mkv", ".mov", ".webm", ".avi"}:
+                display_info(f"\nConverting video file: {file_name}", "info")
+                # extract_audio_from_video should return a Path or str pointing to extracted audio
+                extracted = extract_audio_from_video(str(p))
+                if not extracted:
+                    display_info(f"Failed to extract audio from {file_name}", "warning")
+                    continue
+                extracted_path = Path(extracted)
+                # convert extracted audio to wav 16k mono and normalize
+                audio = AudioSegment.from_file(str(extracted_path))
+                audio = normalize_audio(audio)
+                wav_path = (output_dir / (p.stem + ".wav")).resolve()
+                audio.export(str(wav_path), format="wav", parameters=["-ac", "1", "-ar", "16000"])
+                track_temp_files('create', str(wav_path))
+                files_to_process.append(str(wav_path))
+
+            elif suffix != ".wav":
+                display_info(f"\nConverting audio file: {file_name}", "info")
+                audio = AudioSegment.from_file(str(p))
+                audio = normalize_audio(audio)
+                wav_path = (output_dir / (p.stem + ".wav")).resolve()
+                audio.export(str(wav_path), format="wav", parameters=["-ac", "1", "-ar", "16000"])
+                track_temp_files('create', str(wav_path))
+                files_to_process.append(str(wav_path))
+
+            else:
+                # Already wav: ensure it's 16k mono; if not, convert/copy to output_dir
+                display_info(f"\nFound WAV file: {file_name}", "info")
+                wav = AudioSegment.from_file(str(p))
+                needs_conversion = (wav.channels != 1) or (wav.frame_rate != 16000)
+                dest = (output_dir / p.name).resolve()
+                if needs_conversion:
+                    display_info(f"Converting WAV to 16k mono: {file_name}", "info")
+                    wav = normalize_audio(wav)
+                    wav.export(str(dest), format="wav", parameters=["-ac", "1", "-ar", "16000"])
+                    track_temp_files('create', str(dest))
+                else:
+                    # copy to output_dir if not already there
+                    if p.resolve() != dest:
+                        import shutil as _sh
+                        _sh.copy2(str(p), str(dest))
+                        track_temp_files('create', str(dest))
+                files_to_process.append(str(dest))
+
+        except Exception as e:
+            display_info(f"Error processing {file_name}: {e}", "error")
+            continue
+
     display_info(f"\nFound {len(files_to_process)} files to process", "info")
     return files_to_process
+
 
 def cleanup_audio_files():
     """
@@ -1845,7 +2399,7 @@ def check_file_status(audio_name: str, output_folder: str) -> tuple[bool, bool]:
     
     return is_converted, is_transcribed
 
-def process_single_file(audio_path: str, audio_name: str, output_folder: str, noise_reduction: bool = False, reduction_strength: float = 0.5, skip_speed_optimization: bool = False) -> None:
+def process_single_file(audio_path: str, audio_name: str, output_folder: str, video_url: str = "", noise_reduction: bool = False, reduction_strength: float = 0.5, skip_speed_optimization: bool = False) -> None:
     """
     Process a single audio file without any interactive input.
     Args:
@@ -1860,6 +2414,7 @@ def process_single_file(audio_path: str, audio_name: str, output_folder: str, no
     base_name = os.path.splitext(audio_name)[0]
     transcript_file = os.path.join(output_folder, f"{base_name}.txt")
     processed_file = os.path.join(output_folder, f"{base_name}_processed.txt")
+    json_file = os.path.join(output_folder, f"{base_name}.json")  # JSON output file
 
     if is_transcribed:
         display_info(f"\nFile {audio_name} has already been processed. Skipping...", "info")
@@ -1889,7 +2444,7 @@ def process_single_file(audio_path: str, audio_name: str, output_folder: str, no
             duration_ms = len(audio)
             if duration_ms > 10 * 60 * 1000:  # If longer than 10 minutes
                 display_info("File is longer than 10 minutes. Attempting speed optimization...", "info")
-                optimal_speed = find_optimal_audio_speed(audio_path)
+                optimal_speed = 1.0
                 if optimal_speed > 1.001:
                     display_info(f"Optimal speed {optimal_speed:.2f}x identified", "success")
                     sped_up_wav_path = os.path.join("audio", f"{os.path.splitext(audio_name)[0]}_speed_{optimal_speed:.2f}x.wav")
@@ -1906,124 +2461,23 @@ def process_single_file(audio_path: str, audio_name: str, output_folder: str, no
                         display_info(f"Error creating sped-up version: {str(e)}", "error")
                         display_info("Falling back to original speed", "warning")
         display_info("Transcribing audio...", "info")
-        output_text = transcribe_audio(audio_path, noise_reduction=noise_reduction, reduction_strength=reduction_strength)
+        output_text, segments = transcribe_audio_with_timestamps(audio_path, noise_reduction=noise_reduction, reduction_strength=reduction_strength)
         with open(transcript_file, "w", encoding="utf-8") as f:
             f.write(output_text)
         display_info(f"✓ Raw transcript saved to: {transcript_file}", "success")
+        
+        # Export to JSON with timestamps
+        video_title = base_name.replace('_', ' ').title()
+        export_to_json(json_file, video_url, video_title, segments)
+        display_info(f"✓ JSON with timestamps saved to: {json_file}", "success")
+        
         display_info("Processing with Gemini...", "info")
         processed_text = process_transcript_with_gemini(output_text)
         with open(processed_file, "w", encoding="utf-8") as f:
             f.write(processed_text)
         display_info(f"✓ Processed output saved to: {processed_file}", "success")
 
-def find_optimal_audio_speed(clean_wav_path: str) -> float:
-    """
-    Determines the optimal playback speed for an audio file that maintains
-    a minimum transcription accuracy.
-    Returns the optimal speed multiplier (e.g., 1.0, 1.25).
-    """
-    display_info(f"\nFinding optimal speed for: {os.path.basename(clean_wav_path)}", "info")
-    
-    try:
-        audio = AudioSegment.from_file(clean_wav_path)
-    except Exception as e:
-        display_info(f"Error loading audio: {e}. Using default speed 1.0x.", "warning")
-        return 1.0
 
-    # Test speeds from 1.0x to 2.25x
-    speeds_to_try = [1.0, 1.2, 1.3, 1.4, 1.5, 1.75, 2.0, 2.25]
-    
-    # Extract a 30-second segment from the middle of the audio
-    middle_point = len(audio) // 2
-    test_segment = audio[middle_point - 15000:middle_point + 15000]
-    
-    if len(test_segment) < 10000:  # If audio is too short
-        display_info("Audio is too short for speed testing. Using default speed 1.0x.", "warning")
-        return 1.0
-    
-    # Save the test segment
-    test_segment_path = "temp_speed_test.wav"
-    test_segment.export(test_segment_path, format="wav", parameters=["-ac", "1", "-ar", "16000"])
-    
-    try:
-        # Get baseline transcript at 1.0x speed
-        baseline_text = transcribe_audio(test_segment_path)
-        if not baseline_text or baseline_text.startswith("Error:"):
-            display_info("Failed to get baseline transcript. Using default speed 1.0x.", "warning")
-            return 1.0
-            
-        best_speed = 1.0
-        best_similarity = 1.0
-        min_similarity_threshold = 0.5  # 50% average similarity needed for a segment to pass
-        min_segments_passed_ratio = 0.7  # At least 70% of tested segments must pass the threshold
-        
-        # Test each speed
-        speed_results = {speed: 0 for speed in speeds_to_try}  # Track successful tests for each speed
-        
-        for speed in tqdm(speeds_to_try, desc="Testing speeds", ncols=80, leave=False):
-            if speed == 1.0:
-                continue  # Skip baseline speed
-                
-            # Create sped-up version
-            sped_up_path = f"temp_speed_test_{speed}x.wav"
-            try:
-                ffmpeg_command = [
-                    'ffmpeg', '-i', test_segment_path,
-                    '-filter:a', f'atempo={speed}',
-                    '-vn', '-y', sped_up_path
-                ]
-                subprocess.run(ffmpeg_command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                
-                # Get transcript at this speed
-                sped_up_text = transcribe_audio(sped_up_path)
-                if sped_up_text and not sped_up_text.startswith("Error:"):
-                    # Calculate similarity
-                    similarity = calculate_text_similarity(baseline_text, sped_up_text)["average_similarity_score"]
-                    
-                    # Track successful tests
-                    if similarity >= min_similarity_threshold:
-                        speed_results[speed] += 1
-                    
-                    # Update best speed if this one is better
-                    if similarity > best_similarity:
-                        best_similarity = similarity
-                        best_speed = speed
-                        
-            except Exception as e:
-                display_info(f"Error testing speed {speed}x: {str(e)}", "warning")
-                continue
-            finally:
-                # Clean up sped-up file
-                if os.path.exists(sped_up_path):
-                    os.remove(sped_up_path)
-        
-        # Clean up test segment
-        if os.path.exists(test_segment_path):
-            os.remove(test_segment_path)
-            
-        # Find speeds that meet the minimum threshold
-        eligible_speeds = []
-        for speed, success_count in speed_results.items():
-            if success_count >= min_segments_passed_ratio:
-                eligible_speeds.append(speed)
-        
-        if eligible_speeds:
-            # Choose the highest speed that meets the criteria
-            final_speed = max(eligible_speeds)
-            display_info(f"✓ Optimal speed found: {final_speed}x (similarity: {best_similarity:.2f})", "success")
-            return final_speed
-        else:
-            # If no speed meets the criteria, use the one with best similarity
-            if best_similarity > min_similarity_threshold:
-                display_info(f"✓ Best available speed found: {best_speed}x (similarity: {best_similarity:.2f})", "success")
-                return best_speed
-            else:
-                display_info("No suitable speed found. Using default speed 1.0x.", "info")
-                return 1.0
-            
-    except Exception as e:
-        display_info(f"Error during speed testing: {str(e)}. Using default speed 1.0x.", "warning")
-        return 1.0
 
 def cleanup_temp_files() -> None:
     """
@@ -2128,35 +2582,36 @@ def optimize_model_for_inference():
 
 def optimize_audio_processing(audio: AudioSegment) -> AudioSegment:
     """
-    Optimize audio processing for faster transcription.
-    
-    Args:
-        audio (AudioSegment): Input audio segment
-        
-    Returns:
-        AudioSegment: Optimized audio segment
+    Optimize audio processing for faster transcription and safer normalization.
     """
     try:
-        # Convert to mono if stereo
-        if audio.channels > 1:
+        # 1. Remove invalid cases
+        if audio.dBFS == float("-inf") or audio.max == 0:
+            display_info("⚠️ Audio appears silent or corrupted, skipping optimization.", "warning")
+            return audio
+
+        # 2. Convert to mono
+        if audio.channels != 1:
             audio = audio.set_channels(1)
-        
-        # Set optimal sample rate
+
+        # 3. Ensure 16kHz sample rate
         if audio.frame_rate != 16000:
             audio = audio.set_frame_rate(16000)
-        
-        # Normalize audio
+
+        # 4. Normalize safely (peak normalize)
         audio = normalize_audio(audio)
-        
-        # Apply noise reduction if needed
-        if audio.dBFS < -30:
-            # Simple noise gate
-            audio = audio.apply_gain(10)  # Boost quiet parts
-        
+
+        # 5. Light gain if too quiet (avoid boosting noise)
+        if audio.dBFS < -35:
+            audio = audio.apply_gain(min(15, -25 - audio.dBFS))  
+            # Example: if -50 dBFS, gain ~15 dB only
+
         return audio
+
     except Exception as e:
         display_info(f"Error optimizing audio: {str(e)}", "error")
         return audio
+
 
 def get_urls() -> list[str]:
     """

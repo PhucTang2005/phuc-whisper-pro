@@ -7,12 +7,14 @@ from datetime import datetime
 from phowhisper import (
     convert_youtube_url,
     download_youtube_audio_ytdlp,
+    export_to_json,
     transcribe_audio,
     process_transcript_with_gemini,
     ask_gemini_question,
     cleanup_audio_folder,
     detect_audio_language,
-    load_transcriber_for_language
+    load_transcriber_for_language,
+    transcribe_audio_with_timestamps
 )
 
 class ResultViewer(tk.Toplevel):
@@ -654,9 +656,9 @@ class TranscriptionApp:
             detected_language = detect_audio_language(audio_path)
             load_transcriber_for_language(detected_language)
                 
-            # Transcribe audio
-            self.update_progress("Transcribing audio...")
-            output_text = transcribe_audio(audio_path)
+            # Transcribe audio WITH TIMESTAMPS
+            self.update_progress("Transcribing audio with timestamps...")
+            output_text, segments = transcribe_audio_with_timestamps(audio_path, video_url=youtube_url)
             
             # Save raw transcript
             base_name = os.path.splitext(os.path.basename(audio_path))[0]
@@ -666,6 +668,13 @@ class TranscriptionApp:
                 f.write(output_text)
             self.update_progress(f"Raw transcript saved to: {transcript_file}")
             
+            # Export to JSON with timestamps
+            self.update_progress("Exporting to JSON with timestamps...")
+            json_file = os.path.join("output", f"{base_name}.json")
+            video_title = base_name.replace('_', ' ').title()
+            export_to_json(json_file, youtube_url, video_title, segments)
+            self.update_progress(f"JSON exported to: {json_file}")
+
             # Process with Gemini
             self.update_progress("Processing with Gemini AI...")
             processed_text = process_transcript_with_gemini(output_text)
